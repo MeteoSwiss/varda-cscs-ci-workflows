@@ -6,17 +6,28 @@
 # local`, and its nested include of cluster.yml switches to local inside this
 # project too, so the pipeline tests the commit under review, never main.
 #
-# One job, on `.baremetal-runner-mch` — the cluster cluster.yml names, i.e. the
-# one every consumer is on. It runs the shell, env, uenv and uv blocks end to end — uv
-# install, a uv sync on a dependency-free fixture project on a uv-managed
-# Python — then checks it landed on that cluster. A PR that switches cluster.yml
-# therefore tests the new cluster before anyone is moved to it.
+# All jobs on `.baremetal-runner-mch` — the cluster cluster.yml names, i.e. the
+# one every consumer is on. `selftest` runs the shell, env, uenv and uv blocks
+# end to end — uv install, a uv sync on a dependency-free fixture project on a
+# uv-managed Python — then checks it landed on that cluster. A PR that switches
+# cluster.yml therefore tests the new cluster before anyone is moved to it.
+#
+# `exit-code-probe` and `exit-code-verify` check that the runner reports a
+# failing script as failed, also one that uses .mch-cleanup-on-exit. As of
+# 2026-11 they do not pass: the FirecREST baremetal driver (v0.4.0) reports
+# every job on linard as succeeded, whatever its exit code — reported to CSCS.
+# Until that is fixed, verify fails but shows green too; its log says which.
 
 include:
   - local: '/v1/.ci-ext-mch.yml'
 
+stages:
+  - test
+  - verify
+
 selftest:
   extends: [.baremetal-runner-mch]
+  stage: test
   variables:
     SLURM_TIMELIMIT: '00:10:00'
     MCH_WORK_NAME: 'mch-recipes-selftest'
@@ -47,3 +58,68 @@ selftest:
       PY
     - !reference [.mch-assert-cluster, script]
     - !reference [.mch-cleanup, script]
+
+# Must FAIL, with exit code 42 — that one failure is allowed, so the pipeline
+# passes with a warning. The marker is uploaded only if the runner saw the job
+# fail (artifacts:when on_failure); were the exit code swallowed, the job would
+# show green, upload nothing, and exit-code-verify would fail.
+exit-code-probe:
+  extends: [.baremetal-runner-mch]
+  stage: test
+  allow_failure:
+    exit_codes: [42]
+  artifacts:
+    when: on_failure
+    paths: [probe-failed]
+  variables:
+    GIT_STRATEGY: 'none'
+    SLURM_TIMELIMIT: '00:05:00'
+    MCH_WORK_NAME: 'mch-recipes-probe'
+  script:
+    - !reference [.mch-sh-preamble, script]
+    - !reference [.mch-env-paths, script]
+    - !reference [.mch-cleanup-on-exit, script]
+    - |
+      banner "Fail on purpose (exit 42)"
+      touch "$CI_PROJECT_DIR/probe-failed"
+      # A failing command under set -e, not an explicit exit: the way a real
+      # job fails (e.g. `just model-register` in the register job).
+      ( exit 42 )
+      echo "set -e did not stop the script" >&2
+
+exit-code-verify:
+  extends: [.baremetal-runner-mch]
+  stage: verify
+  needs:
+    - job: exit-code-probe
+      artifacts: true
+  # Not GIT_STRATEGY none: the jobs share CI_PROJECT_DIR on $SCRATCH, so the
+  # probe's marker is on disk whatever the runner thought of the probe. The
+  # fetch's `git clean -ffdx` removes it before the artifacts are restored, so
+  # only an uploaded marker counts.
+  variables:
+    GIT_STRATEGY: 'fetch'
+    SLURM_TIMELIMIT: '00:05:00'
+  script:
+    - |
+      git -C "$CI_PROJECT_DIR" status --short --ignored
+      test -f "$CI_PROJECT_DIR/probe-failed" \
+        || { echo "exit-code-probe exited 42 but the runner reported success" >&2; exit 1; }
+      echo "exit-code-probe was reported failed, as it should be"
+
+# Minimal reproducer for the CSCS ticket: cscs-ci's own runner template, the
+# FirecREST settings spelled out, none of this repository's blocks — and a
+# script that just exits 1. Must show red; shows "Job succeeded".
+cscs-ticket-reproducer:
+  extends: [.f7t-baremetal-runner]
+  stage: test
+  variables:
+    F7T_URL: 'https://api.cscs.ch/mch/firecrest/v2'
+    FIRECREST_SYSTEM: 'linard'
+    ARCH: 'x86_64'
+    SLURM_JOB_NUM_NODES: 1
+    SLURM_NTASKS: 1
+    GIT_STRATEGY: 'none'
+  script:
+    - echo "about to exit 1"
+    - exit 1
